@@ -1,0 +1,82 @@
+name: Update RTK Banned IP List
+
+on:
+  schedule:
+    - cron: '0 4 * * *'  # Daily at 04:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the RTK source is unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      # The deployed site carries source.sha256 of the RTK file it was built
+      # from; skip the rest when the current file hashes the same. A missing
+      # or unreachable live hash counts as changed.
+      - name: Check source for changes
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          read -r source_url live_url < <(python3 -c 'import generate as g; print(g.SOURCE_URL, g.LIST_URL.rsplit("/", 1)[0] + "/source.sha256")')
+          new=$(curl -fsSL --retry 3 "$source_url" | sha256sum | cut -d' ' -f1)
+          old=$(curl -fsSL --retry 3 "$live_url" 2>/dev/null || true)
+          echo "source: $new"
+          echo "live:   ${old:-<none>}"
+          if [ "$FORCE" = "true" ] || [ "$new" != "$old" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "RTK source unchanged; skipping build." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Generate list
+        if: steps.check.outputs.changed == 'true'
+        run: python3 generate.py
+
+      # Served from <owner>.github.io: OpenWrt's uclient-fetch (used by podkop)
+      # can download from there, unlike github.com release URLs.
+      - name: Prepare Pages site
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mkdir -p site
+          cp lt-banned.lst index.html source.sha256 site/
+          touch site/.nojekyll
+
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - if: steps.check.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  # Separate job: deploy-pages can query the artifact list before a same-job
+  # upload is visible ("No artifacts named github-pages"), and a failed deploy
+  # can be re-run on its own.
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
